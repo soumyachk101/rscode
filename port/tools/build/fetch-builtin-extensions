@@ -17,10 +17,20 @@ target=${2:-$os-$arch}
 cd "$VSCODE_SRC"
 # jq on Windows ends lines with CRLF, and the \r in the version made curl exit 3 (malformed URL).
 jq -r '(.builtInExtensions // []) + (.portBuiltInExtensions // []) | .[] | "\(.name) \(.version) \(.sha256 // "-") \(.activationEvents | tojson)"' product.json "$port_product" | tr -d '\r' | while read -r name version sha256 events; do
-  if [[ "$(jq -r .version "$folder/$name/package.json" 2>/dev/null)" != "$version" ]]; then
+  # Different platform VSIXs can share a version. Old caches without a target stamp are fetched once.
+  stamp=$folder/.$name.target
+  cached_target=
+  [[ ! -f $stamp ]] || cached_target=$(<"$stamp")
+  if [[ "$(jq -r .version "$folder/$name/package.json" 2>/dev/null)" != "$version" ||
+    ( $cached_target != "target:$target" && $cached_target != universal ) ]]; then
     publisher=${name%%.*}
     extension=${name#*.}
-    url=$(curl -sf "https://open-vsx.org/api/$publisher/$extension/$version" | jq -r --arg target "$target" '.downloads[$target] // .downloads.universal')
+    download=$(curl -sf "https://open-vsx.org/api/$publisher/$extension/$version" | jq -er --arg target "$target" '
+      .downloads | [
+        (.[$target] // .universal // error("no download for \($target)")),
+        (if keys == ["universal"] then "universal" else "target:\($target)" end)
+      ] | @tsv' | tr -d '\r')
+    IFS=$'\t' read -r url cache_target <<<"$download"
     vsix=$(mktemp)
     curl -sfL -o "$vsix" "$url"
     # Upstream's product.json names the hash of each of its extensions; macOS has shasum, Git Bash and Linux sha256sum.
@@ -39,8 +49,10 @@ jq -r '(.builtInExtensions // []) + (.portBuiltInExtensions // []) | .[] | "\(.n
     else
       7z x -y -bso0 -o"$unpacked" "$vsix"
     fi
+    rm -f "$stamp"
     rm -rf "${folder:?}/$name"
     mv "$unpacked/extension" "$folder/$name"
+    printf '%s\n' "$cache_target" >"$stamp"
     rm -rf "$vsix" "$unpacked"
     echo "$name $version $target"
   fi
